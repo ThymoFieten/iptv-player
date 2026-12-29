@@ -1,0 +1,105 @@
+# Looks for new messages from the testers of the app, and wakes the helper that handles them.
+name: Watch for reports
+on:
+  schedule:
+    - cron: "3-59/5 * * * *"
+  workflow_dispatch:
+permissions: {}
+concurrency: watch
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Look for new messages
+        shell: python3 -I {0}
+        env:
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          FIRE_TOKEN: ${{ secrets.FIRE_TOKEN }}
+        run: |
+          import json, os, sys, time, urllib.error, urllib.parse, urllib.request
+
+          # Wakes the helper when someone writes in the reports or features channel. The log is public, so this
+          # prints no names and no messages. The eyes that the bot puts under a message mean: passed on.
+          CHANNELS = {"reports", "features"}
+          MOST_EACH, MOST_ALL = 10, 30  # Messages passed on in 24 hours, for one person and for everyone.
+          EYES = urllib.parse.quote("\U0001F440")
+          DISCORD = "https://discord.com/api/v10"
+          FIRE = "https://api.anthropic.com/v1/claude_code/routines/trig_016EYNAb4bzLeEmvRtzZf6GK/fire"
+
+
+          def call(url, headers, method="GET", body=None):
+              data = json.dumps(body).encode() if body is not None else (b"" if method != "GET" else None)
+              request = urllib.request.Request(url, data, {"Content-Type": "application/json", **headers}, method=method)
+              with urllib.request.urlopen(request, timeout=30) as answer:
+                  text = answer.read()
+                  return json.loads(text) if text else None
+
+
+          def discord(path, method="GET"):
+              time.sleep(0.3)  # Stays below Discord's limits.
+              return call(DISCORD + path, {"Authorization": "Bot " + os.environ["DISCORD_TOKEN"], "User-Agent": "DiscordBot (https://discord.com, 1.0)"}, method)
+
+
+          def wake():
+              call(FIRE, {"Authorization": "Bearer " + os.environ["FIRE_TOKEN"], "anthropic-version": "2023-06-01",
+                          "anthropic-beta": "experimental-cc-routine-2026-04-01"}, "POST", {"text": "There is a new message in Discord."})
+
+
+          def passed_on(message):
+              return any(r.get("me") and r["emoji"].get("name") == "\U0001F440" for r in message.get("reactions", []))
+
+
+          def choose(messages, now):
+              """The new messages to pass on, within the limits. Discord's ids hold the time of a message."""
+              people = [m for m in messages if not m["author"].get("bot") and not m.get("webhook_id") and m.get("type", 0) in (0, 19)]
+              recent = [m for m in people if ((int(m["id"]) >> 22) + 1420070400000) / 1000 > now - 86400]
+              each = {}
+              for m in recent:
+                  if passed_on(m):
+                      each[m["author"]["id"]] = each.get(m["author"]["id"], 0) + 1
+              new = []
+              for m in sorted((m for m in recent if not passed_on(m)), key=lambda m: int(m["id"])):
+                  author = m["author"]["id"]
+                  if each.get(author, 0) < MOST_EACH and sum(each.values()) < MOST_ALL:
+                      each[author] = each.get(author, 0) + 1
+                      new.append(m)
+              return new
+
+
+          def main():
+              if not os.environ.get("DISCORD_TOKEN") or not os.environ.get("FIRE_TOKEN"):
+                  print("The keys are not saved yet.")
+                  return
+              messages = []
+              for guild in discord("/users/@me/guilds"):
+                  rooms = [c["id"] for c in discord(f"/guilds/{guild['id']}/channels") if c["type"] == 0 and c["name"] in CHANNELS]
+                  rooms += [t["id"] for t in discord(f"/guilds/{guild['id']}/threads/active")["threads"] if t.get("parent_id") in rooms]
+                  for room in rooms:
+                      messages += [{**m, "channel_id": room} for m in discord(f"/channels/{room}/messages?limit=50")]
+              new = choose(messages, time.time())
+              if not new:
+                  print("Nothing new.")
+                  return
+              # The mark comes first: if it cannot be placed, waking would repeat every few minutes.
+              marks = [f"/channels/{m['channel_id']}/messages/{m['id']}/reactions/{EYES}/@me" for m in new]
+              done = []
+              try:
+                  for mark in marks:
+                      discord(mark, "PUT")
+                      done.append(mark)
+                  wake()
+              except Exception:
+                  for mark in done:
+                      discord(mark, "DELETE")
+                  raise
+              print("Passed on.")
+
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except urllib.error.HTTPError as e:
+                  sys.exit(f"{urllib.parse.urlparse(e.url).hostname} answered {e.code}.")
+              except Exception as e:
+                  sys.exit(f"Failed: {type(e).__name__}.")
